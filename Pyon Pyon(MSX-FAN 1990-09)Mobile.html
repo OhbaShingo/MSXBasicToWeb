@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <title>8bit Sensation - Jump Platforms</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overscroll-behavior: none; }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 12px; }
+    .row { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+    canvas {
+      image-rendering: pixelated;
+      border: 1px solid rgba(127,127,127,.5);
+      background: #000;
+
+      /* 表示2倍（PCでもスマホでも） */
+      width: 512px;
+      height: 384px;
+
+      touch-action: none; /* 重要：スワイプをブラウザスクロールに取られない */
+    }
+    .panel { flex: 1 1 320px; }
+    .hud { margin: 8px 0 0; display: grid; gap: 6px; }
+    .hud div { padding: 8px 10px; border: 1px solid rgba(127,127,127,.35); border-radius: 8px; }
+    .kbd { display:inline-block; padding: 2px 6px; border: 1px solid rgba(127,127,127,.5); border-bottom-width: 3px; border-radius: 6px; }
+    .btns { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
+    button { padding: 8px 10px; border-radius: 10px; border: 1px solid rgba(127,127,127,.5); background: rgba(127,127,127,.12); cursor: pointer; }
+    button:active { transform: translateY(1px); }
+    .note { opacity:.85; font-size: 13px; line-height: 1.5; }
+
+    /* スマホ時は画面幅にフィット */
+    @media (max-width: 640px) {
+      .wrap { padding: 8px; }
+      canvas { width: 100%; height: auto; aspect-ratio: 256 / 192; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="row">
+      <canvas id="cv" width="256" height="192"></canvas>
+
+      <div class="panel">
+        <h2 style="margin:0 0 6px;">8bit Sensation - Jump Platforms</h2>
+        <div class="note">
+          PC：<span class="kbd">←</span><span class="kbd">→</span> 移動 / <span class="kbd">Space</span> スタート＆ジャンプ<br>
+          スマホ：<b>タップでスタート＆ジャンプ</b> / <b>左右スワイプで移動</b>（右スワイプ=右、左スワイプ=左）
+        </div>
+
+        <div class="hud">
+          <div id="hud1">SCORE: 0</div>
+          <div id="hud2">LEVEL(SC): 0</div>
+          <div id="hud3">BEST TIME: --</div>
+          <div id="hud4">STATUS: READY</div>
+        </div>
+
+        <div class="btns">
+          <button id="btnRestart">リスタート</button>
+          <button id="btnPause">一時停止</button>
+          <button id="btnSound">サウンド: ON</button>
+        </div>
+
+        <div class="note" style="margin-top:10px;">
+          操作仕様（スマホ）<br>
+          ・画面タップ：READYなら開始、PLAY中ならジャンプ<br>
+          ・右スワイプ：右へ加速（短時間）／左スワイプ：左へ加速（短時間）<br>
+          ・スクロール防止のため、キャンバス上ではブラウザのスワイプ動作を無効化しています。
+        </div>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const W = 256, H = 192;
+  const FLOOR_Y_MAX = 181;
+  const TOP_Y_MIN = 1;
+  const PLATFORM_COUNT = 29;
+
+  const PLAYER_SIZE = 8;
+  const PLAT_W = 16;
+  const PLAT_H = 6;
+
+  // 遅め
+  const SPEED_SCALE = 0.60;
+
+  function rnd() { return Math.random(); }
+  function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+
+  // ===== キーボード入力 =====
+  const keys = new Set();
+  window.addEventListener('keydown', (e) => {
+    keys.add(e.code);
+    if (["ArrowLeft","ArrowRight","Space"].includes(e.code)) e.preventDefault();
+  }, { passive:false });
+  window.addEventListener('keyup', (e) => keys.delete(e.code));
+
+  // ===== サウンド =====
+  let soundOn = true;
+  const audio = new (window.AudioContext || window.webkitAudioContext)();
+  function beep(freq=880, dur=0.06, type="square", gain=0.05) {
+    if (!soundOn) return;
+    if (audio.state === "suspended") audio.resume().catch(()=>{});
+    const osc = audio.createOscillator();
+    const g = audio.createGain();
+    osc.type = type;
+    osc.frequency.value = freq;
+    g.gain.value = gain;
+    osc.connect(g); g.connect(audio.destination);
+    osc.start();
+    osc.stop(audio.currentTime + dur);
+  }
+
+  // ===== 描画 =====
+  const cv = document.getElementById('cv');
+  const ctx = cv.getContext('2d');
+
+  function clear() {
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0,0,W,H);
+  }
+  function drawPlayer(x,y) {
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(x, y, PLAYER_SIZE, PLAYER_SIZE);
+    ctx.fillStyle = "#00f";
+    ctx.fillRect(x+2, y+2, 1, 1);
+    ctx.fillRect(x+5, y+2, 1, 1);
+  }
+  function drawPlatform(p) {
+    ctx.fillStyle = "#0f0";
+    ctx.fillRect(p.x, p.y, PLAT_W, PLAT_H);
+    ctx.fillStyle = "#060";
+    ctx.fillRect(p.x, p.y + PLAT_H - 1, PLAT_W, 1);
+  }
+  function drawTextShadow(text, x, y) {
+    ctx.font = "10px ui-monospace, Menlo, Consolas, monospace";
+    ctx.fillStyle = "rgba(0,0,0,.7)";
+    ctx.fillText(text, x+1, y+1);
+    ctx.fillStyle = "#fff";
+    ctx.fillText(text, x, y);
+  }
+
+  // ===== 状態 =====
+  let X = 123, Y = 180, XP = 0, YP = -8, SC = -5;
+  let bestTime = null;
+  let timeStart = performance.now();
+  let paused = false;
+
+  let started = false;
+  let plats = [];
+
+  // ===== スマホ操作入力（スワイプ） =====
+  // swipeDir: -1 左 / +1 右 / 0 なし
+  // swipeHoldFrames: 何フレーム加速として効かせるか
+  let swipeDir = 0;
+  let swipeHoldFrames = 0;
+
+  // スワイプ判定用
+  let touchActive = false;
+  let tStartX = 0, tStartY = 0, tStartT = 0;
+
+  // しきい値（お好みで）
+  const SWIPE_MIN_PX = 24;      // これ以上動けばスワイプ
+  const SWIPE_MAX_TIME = 350;   // ms以内をスワイプとみなす
+  const SWIPE_HOLD = 10;        // スワイプ1回で何フレーム加速させるか
+
+  // タップ判定（スワイプと区別）
+  const TAP_MAX_MOVE = 10;      // px
+  const TAP_MAX_TIME = 250;     // ms
+
+  cv.addEventListener('pointerdown', (e) => {
+    // iOS対策：音の初期化をユーザー操作で確実に
+    if (audio.state === "suspended") audio.resume().catch(()=>{});
+
+    cv.setPointerCapture(e.pointerId);
+    touchActive = true;
+    tStartX = e.clientX;
+    tStartY = e.clientY;
+    tStartT = performance.now();
+    e.preventDefault();
+  }, { passive:false });
+
+  cv.addEventListener('pointermove', (e) => {
+    if (!touchActive) return;
+    e.preventDefault();
+  }, { passive:false });
+
+  cv.addEventListener('pointerup', (e) => {
+    if (!touchActive) return;
+    touchActive = false;
+
+    const dx = e.clientX - tStartX;
+    const dy = e.clientY - tStartY;
+    const dt = performance.now() - tStartT;
+
+    const adx = Math.abs(dx);
+    const ady = Math.abs(dy);
+
+    // タップ：移動量が小さく短時間
+    const isTap = (adx <= TAP_MAX_MOVE && ady <= TAP_MAX_MOVE && dt <= TAP_MAX_TIME);
+
+    if (isTap) {
+      // タップで「開始 or ジャンプ」
+      if (!started) {
+        started = true;
+        timeStart = performance.now();
+        beep(440, 0.04, "square", 0.04);
+      } else if (!paused) {
+        // PLAY中はジャンプ
+        if (YP > -2) {
+          YP = -8;
+          beep(660, 0.04, "square", 0.04);
+        } else {
+          beep(440, 0.02, "square", 0.03);
+        }
+      }
+      setHUD();
+      return;
+    }
+
+    // 横スワイプ優先：横が十分で、かつ縦より大きい
+    const isSwipe = (dt <= SWIPE_MAX_TIME && adx >= SWIPE_MIN_PX && adx > ady);
+
+    if (isSwipe && started && !paused) {
+      swipeDir = (dx > 0) ? 1 : -1;
+      swipeHoldFrames = SWIPE_HOLD;
+    }
+
+    e.preventDefault();
+  }, { passive:false });
+
+  // ===== HUD =====
+  const hud1 = document.getElementById('hud1');
+  const hud2 = document.getElementById('hud2');
+  const hud3 = document.getElementById('hud3');
+  const hud4 = document.getElementById('hud4');
+
+  function setHUD() {
+    hud1.textContent = `SCORE: ${SC * 20}`;
+    hud2.textContent = `LEVEL(SC): ${SC}`;
+    hud3.textContent = `BEST TIME: ${bestTime == null ? "--" : bestTime.toFixed(2) + "s"}`;
+    hud4.textContent = `STATUS: ${started ? (paused ? "PAUSED" : "PLAY") : "READY"}`;
+  }
+
+  // ===== 初期化 =====
+  function initRound(noAdvance=false) {
+    if (!noAdvance) SC += 5;
+
+    X = 123;
+    Y = 180;
+    XP = 0;
+    YP = -8;
+
+    plats = [];
+    for (let i=1; i<=PLATFORM_COUNT; i++) {
+      const A = rnd() * (SC*2 + 115) + 67 - SC;
+      const B = (i-1)*6 + 8;
+      plats.push({ x: clamp(Math.floor(A), 0, W-PLAT_W), y: clamp(Math.floor(B), 0, H-PLAT_H) });
+    }
+
+    timeStart = performance.now();
+    setHUD();
+  }
+
+  // ===== 当たり =====
+  function handlePlatformCollision(prevY) {
+    if (YP <= 2) return false;
+
+    const px1 = X, px2 = X + PLAYER_SIZE;
+    const py2 = Y + PLAYER_SIZE;
+
+    for (const p of plats) {
+      const sx1 = p.x, sx2 = p.x + PLAT_W;
+      const sy1 = p.y, sy2 = p.y + PLAT_H;
+
+      const overlapX = (px1 < sx2) && (px2 > sx1);
+      const overlapY = (Y < sy2) && (py2 > sy1);
+      if (!overlapX || !overlapY) continue;
+
+      const prevFoot = prevY + PLAYER_SIZE;
+      if (prevFoot <= sy1 + 1) {
+        Y = sy1 - PLAYER_SIZE;
+        YP = -8;
+        beep(880, 0.06, "square", 0.05);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // ===== PC入力（Space/矢印） =====
+  let lastSpace = false;
+
+  function updateInputKeyboardAndSwipe() {
+    // READY中：Spaceで開始
+    const space = keys.has("Space");
+    const justSpace = space && !lastSpace;
+    lastSpace = space;
+
+    if (!started) {
+      if (justSpace) {
+        started = true;
+        timeStart = performance.now();
+        beep(440, 0.04, "square", 0.04);
+      }
+      return;
+    }
+
+    // 方向：キーボード or スワイプ（スワイプが残ってたら優先）
+    let dir = 0;
+    const left = keys.has("ArrowLeft");
+    const right = keys.has("ArrowRight");
+    if (right && !left) dir = 1;
+    else if (left && !right) dir = -1;
+
+    if (swipeHoldFrames > 0) {
+      dir = swipeDir;
+      swipeHoldFrames--;
+      if (swipeHoldFrames === 0) swipeDir = 0;
+    }
+
+    // 加速（遅め）
+    const ax = 0.5;
+    if (dir === 1 && XP < 8) XP += ax;
+    if (dir === -1 && XP > -8) XP -= ax;
+
+    // Spaceはジャンプ
+    if (justSpace && !paused) {
+      if (YP > -2) {
+        YP = -8;
+        beep(660, 0.04, "square", 0.04);
+      } else {
+        beep(440, 0.02, "square", 0.03);
+      }
+    }
+  }
+
+  // ===== 物理1ステップ =====
+  function stepOnce() {
+    if (!started || paused) return;
+
+    updateInputKeyboardAndSwipe();
+
+    X += XP;
+
+    // 壁
+    if (X < 1 && XP < 0) { X = 1; XP = -XP * 0.7; beep(220,0.02,"square",0.03); }
+    if (X > 247 && XP > 0) { X = 247; XP = -XP * 0.7; beep(220,0.02,"square",0.03); }
+
+    // 摩擦
+    XP *= 0.85;
+
+    const prevY = Y;
+    Y += YP;
+
+    // 重力（遅め）
+    if (YP < 8) YP += 0.6;
+
+    handlePlatformCollision(prevY);
+
+    if (Y < TOP_Y_MIN) {
+      const elapsed = (performance.now() - timeStart) / 1000;
+      if (bestTime == null || elapsed < bestTime) bestTime = elapsed;
+      beep(990, 0.08, "square", 0.06);
+      initRound(false);
+      return;
+    }
+
+    if (Y > FLOOR_Y_MAX) {
+      beep(110, 0.12, "square", 0.08);
+      X = 123; SC = -5;
+
+      // 落ちたらREADYに戻す（タップ/Spaceで再開）
+      started = false;
+      swipeDir = 0; swipeHoldFrames = 0;
+      initRound(false);
+      setHUD();
+      return;
+    }
+
+    setHUD();
+  }
+
+  // ===== 描画 =====
+  function render() {
+    clear();
+    for (const p of plats) drawPlatform(p);
+    drawPlayer(Math.floor(X), Math.floor(Y));
+
+    drawTextShadow(`SCORE ${SC*20}`, 8, 14);
+    drawTextShadow(`SC ${SC}`, 8, 26);
+
+    if (!started) {
+      ctx.fillStyle = "rgba(0,0,0,.55)";
+      ctx.fillRect(0, 0, W, H);
+      drawTextShadow("TAP / SPACE TO START", 62, 96);
+      drawTextShadow("TAP = JUMP   SWIPE = MOVE", 50, 112);
+    } else if (paused) {
+      ctx.fillStyle = "rgba(0,0,0,.55)";
+      ctx.fillRect(0, 0, W, H);
+      drawTextShadow("PAUSED", 102, 96);
+    }
+  }
+
+  // ===== ループ（間引き） =====
+  let acc = 0;
+  let last = performance.now();
+  const baseStep = 1000/60;
+
+  function loop(t) {
+    const dt = t - last;
+    last = t;
+
+    acc += dt * SPEED_SCALE;
+
+    let n = 0;
+    while (acc >= baseStep && n < 4) {
+      stepOnce();
+      acc -= baseStep;
+      n++;
+    }
+
+    // READY中もSpace開始は見たい
+    if (!started && !paused) {
+      updateInputKeyboardAndSwipe();
+      setHUD();
+    }
+
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  // ===== UI =====
+  document.getElementById('btnRestart').addEventListener('click', () => {
+    X = 123; SC = -5; bestTime = null;
+    started = false;
+    swipeDir = 0; swipeHoldFrames = 0;
+    initRound(false);
+    setHUD();
+  });
+
+  document.getElementById('btnPause').addEventListener('click', () => {
+    paused = !paused;
+    document.getElementById('btnPause').textContent = paused ? "再開" : "一時停止";
+    setHUD();
+  });
+
+  document.getElementById('btnSound').addEventListener('click', () => {
+    soundOn = !soundOn;
+    document.getElementById('btnSound').textContent = `サウンド: ${soundOn ? "ON" : "OFF"}`;
+    if (soundOn) beep(440,0.03,"square",0.03);
+  });
+
+  // ===== 起動 =====
+  // ダイアログなし
+  initRound(true);
+  setHUD();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
